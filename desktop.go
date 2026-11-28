@@ -6,14 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -26,14 +24,17 @@ import (
 )
 
 type desktopController struct {
-	ctx           context.Context
-	interfaceName string
-	scanInterval  time.Duration
-	running       *runningServer
-	youtube       *youtubeBridge
+	ctx              context.Context
+	interfaceName    string
+	scanInterval     time.Duration
+	running          *runningServer
+	youtube          *youtubeBridge
+	multicastBlocked atomic.Bool
+	onDiscoveryState func()
 }
 
 func (controller *desktopController) restart(config appConfig) error {
+	controller.multicastBlocked.Store(false)
 	if controller.running != nil {
 		controller.running.Stop()
 		_ = controller.running.Wait()
@@ -56,6 +57,11 @@ func (controller *desktopController) restart(config appConfig) error {
 		Name: tr("linn.app.name"), Sources: available, Identity: "desktop:" + configPath,
 		InterfaceName: controller.interfaceName, Port: 1338, ScanInterval: controller.scanInterval,
 		YouTube: controller.youtube,
+		OnDiscoveryStatus: func(blocked bool) {
+			if controller.multicastBlocked.Swap(blocked) != blocked && controller.onDiscoveryState != nil {
+				controller.onDiscoveryState()
+			}
+		},
 	})
 	if err != nil {
 		return err
@@ -65,6 +71,7 @@ func (controller *desktopController) restart(config appConfig) error {
 }
 
 func (controller *desktopController) close() error {
+	controller.multicastBlocked.Store(false)
 	if controller.running == nil {
 		return nil
 	}
@@ -85,14 +92,38 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 	window.SetIcon(icon)
 	window.Resize(fyne.NewSize(800, 760))
 	window.CenterOnScreen()
-	window.SetCloseIntercept(window.Hide)
+	var windowVisible atomic.Bool
+	showMainWindow := func() {
+		windowVisible.Store(true)
+		window.Show()
+		window.RequestFocus()
+		setDockVisible(true)
+	}
+	hideMainWindow := func() {
+		windowVisible.Store(false)
+		window.Hide()
+		setDockVisible(false)
+	}
+	window.SetCloseIntercept(hideMainWindow)
+	window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyW, Modifier: fyne.KeyModifierSuper}, func(fyne.Shortcut) {
+		hideMainWindow()
+	})
 	config, err := loadAppConfig()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	controller := &desktopController{ctx: ctx, interfaceName: interfaceName, scanInterval: scanInterval}
+	var uiReady atomic.Bool
+	var rebuild, refreshTray func()
+	controller := &desktopController{
+		ctx: ctx, interfaceName: interfaceName, scanInterval: scanInterval,
+		onDiscoveryState: func() {
+			if uiReady.Load() {
+				fyne.Do(rebuild)
+			}
+		},
+	}
 	cacheDirectory, cacheError := os.UserCacheDir()
 	if cacheError == nil {
 		controller.youtube, cacheError = newYouTubeBridge(ctx, filepath.Join(cacheDirectory, "FolderDLNA", "YouTube"))
@@ -106,7 +137,7 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 		slog.Error(message, "error", err)
 		dialog.ShowError(errors.New(message), window)
 	}
-	youtubePanel, refreshYouTube := newYouTubePanel(ctx, controller.youtube, func() error {
+	youtubePanel, refreshYouTube := newYouTubePanel(ctx, window, controller.youtube, func() error {
 		next := config
 		next.YouTubeEnabled = true
 		if err := saveAppConfig(next); err != nil {
@@ -124,7 +155,6 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 		config = next
 		return nil
 	})
-	var rebuild, refreshTray func()
 	addLibrary := func(folder fyne.ListableURI, err error) {
 		if err != nil {
 			showError("linn.error.open_folder", err)
@@ -214,16 +244,21 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 		rows.Add(youtubePanel)
 		status := tr("linn.server.stopped")
 		if controller.running != nil {
-			count := len(config.Libraries)
-			if controller.youtube != nil {
-				count++
+			if controller.multicastBlocked.Load() {
+				status = tr("linn.server.local_network_blocked")
+			} else {
+				count := len(config.Libraries)
+				if controller.youtube != nil {
+					count++
+				}
+				status = fmt.Sprintf(tr("linn.server.running"), count)
 			}
-			status = fmt.Sprintf(tr("linn.server.running"), count)
 		} else if len(config.Libraries) == 0 {
 			status = tr("linn.server.add_library")
 		}
 		logo := widget.NewIcon(icon)
 		serverStatus := widget.NewLabel(status)
+		serverStatus.Wrapping = fyne.TextWrapWord
 		headerText := container.NewVBox(
 			widget.NewLabelWithStyle(tr("linn.app.name"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			serverStatus,
@@ -240,6 +275,7 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 	}
 	rebuild()
 	quit := func() {
+		slog.Info("Quit requested from tray")
 		cancel()
 		if controller.youtube != nil {
 			controller.youtube.refreshMu.Lock()
@@ -258,7 +294,11 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 			running := controller.running != nil
 			statusText := tr("linn.tray.status_stopped")
 			if running {
-				statusText = tr("linn.tray.status_running")
+				if controller.multicastBlocked.Load() {
+					statusText = tr("linn.tray.status_local_network_blocked")
+				} else {
+					statusText = tr("linn.tray.status_running")
+				}
 			}
 			status := fyne.NewMenuItem(statusText, nil)
 			status.Disabled = true
@@ -335,19 +375,25 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 				scan,
 				fyne.NewMenuItemSeparator(),
 				fyne.NewMenuItem(tr("linn.action.add_library"), openLibraryPicker),
-				fyne.NewMenuItem("YouTube", window.Show),
+				fyne.NewMenuItem("YouTube", showMainWindow),
 				libraries,
 				autostartItem,
 				fyne.NewMenuItemSeparator(),
-				fyne.NewMenuItem(fmt.Sprintf(tr("linn.action.open_app"), tr("linn.app.name")), window.Show),
+				fyne.NewMenuItem(fmt.Sprintf(tr("linn.action.open_app"), tr("linn.app.name")), showMainWindow),
 				fyne.NewMenuItem(tr("linn.action.quit"), quit),
 			))
 		}
 		refreshTray()
 	}
 	if !background || initialLibraryRequestPending() {
-		window.Show()
+		showMainWindow()
+	} else {
+		windowVisible.Store(false)
+		setDockVisible(false)
 	}
+	application.Lifecycle().SetOnStarted(func() {
+		setDockVisible(windowVisible.Load())
+	})
 	if startupError != nil {
 		showError("linn.error.start_server", startupError)
 	}
@@ -357,6 +403,7 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 	go func() {
 		time.Sleep(250 * time.Millisecond)
 		fyne.Do(func() {
+			uiReady.Store(true)
 			if err := requestInitialLibraries(); err != nil {
 				showError("linn.error.folder_access", err)
 				return
@@ -373,28 +420,14 @@ func runDesktop(interfaceName string, scanInterval time.Duration, background boo
 			rebuild()
 		})
 	}()
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		ticker := time.NewTicker(15 * time.Minute)
-		defer ticker.Stop()
-		for {
-			fyne.Do(func() {
-				if config.YouTubeEnabled {
-					refreshYouTube()
-				}
-			})
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+	if controller.youtube != nil {
+		go controller.youtube.autoRefresh(5*time.Minute, func() { fyne.Do(refreshYouTube) })
+	}
 	application.Run()
 	return controller.close()
 }
 
-func newYouTubePanel(ctx context.Context, bridge *youtubeBridge, connected func() error, savePlayback func(youtubePlaybackSettings) error) (fyne.CanvasObject, func()) {
+func newYouTubePanel(ctx context.Context, window fyne.Window, bridge *youtubeBridge, connected func() error, savePlayback func(youtubePlaybackSettings) error) (fyne.CanvasObject, func()) {
 	status := widget.NewLabel(tr("linn.youtube.hint"))
 	status.Wrapping = fyne.TextWrapWord
 	progress := widget.NewProgressBar()
@@ -409,7 +442,7 @@ func newYouTubePanel(ctx context.Context, bridge *youtubeBridge, connected func(
 	})
 	cancelButton.Hide()
 	update := func(login bool) {
-		if bridge == nil || cancelRefresh != nil {
+		if bridge == nil || cancelRefresh != nil || ctx.Err() != nil {
 			return
 		}
 		if !login && !bridge.hasSession() {
@@ -424,24 +457,15 @@ func newYouTubePanel(ctx context.Context, bridge *youtubeBridge, connected func(
 		operationCtx, cancel := context.WithCancel(ctx)
 		cancelRefresh = cancel
 		if login {
-			status.SetText(tr("linn.youtube.waiting_browser"))
+			status.SetText(tr(youTubeLoginWaitingKey))
 		}
 		go func() {
 			defer cancel()
 			var err error
 			if login {
-				var directory string
-				directory, err = installYouTubeExtension()
-				if err == nil {
-					loginCtx, loginCancel := context.WithTimeout(operationCtx, 10*time.Minute)
-					err = bridge.connectBrowser(loginCtx, directory, func(u *url.URL) error {
-						if runtime.GOOS == "darwin" {
-							return exec.CommandContext(loginCtx, "/usr/bin/open", "-a", "/Applications/Yandex.app", u.String()).Run()
-						}
-						return fyne.CurrentApp().OpenURL(u)
-					})
-					loginCancel()
-				}
+				loginCtx, loginCancel := context.WithTimeout(operationCtx, 10*time.Minute)
+				err = bridge.connectYouTube(loginCtx, window)
+				loginCancel()
 			}
 			if err == nil {
 				refreshCtx, refreshCancel := context.WithTimeout(operationCtx, 4*time.Minute)
@@ -486,7 +510,7 @@ func newYouTubePanel(ctx context.Context, bridge *youtubeBridge, connected func(
 					status.SetText(tr(key))
 					return
 				}
-				status.SetText(tr("linn.youtube.ready"))
+				status.SetText(fmt.Sprintf(tr("linn.youtube.ready"), time.Now().Format("15:04")))
 			})
 		}()
 	}

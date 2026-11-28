@@ -8,6 +8,7 @@ static NSString *localized_string(const char *value) {
 
 static char *choose_directories(const char *title, const char *prompt, const char *message) {
     [NSApplication sharedApplication];
+    NSApplicationActivationPolicy previousPolicy = [NSApp activationPolicy];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -21,6 +22,9 @@ static char *choose_directories(const char *title, const char *prompt, const cha
     panel.directoryURL = [NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES];
 
     if ([panel runModal] != NSModalResponseOK) {
+        if (previousPolicy != NSApplicationActivationPolicyRegular) {
+            [NSApp setActivationPolicy:previousPolicy];
+        }
         return strdup("[]");
     }
 
@@ -32,6 +36,9 @@ static char *choose_directories(const char *title, const char *prompt, const cha
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (previousPolicy != NSApplicationActivationPolicyRegular) {
+        [NSApp setActivationPolicy:previousPolicy];
+    }
     return strdup(json.UTF8String ?: "[]");
 }
 

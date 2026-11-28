@@ -8,6 +8,7 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func autostartPath() string {
@@ -23,6 +24,41 @@ func autostartEnabled() (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+func appBundlePath(executable string) (string, bool) {
+	cleaned := filepath.Clean(executable)
+	macOSDir := filepath.Dir(cleaned)
+	contentsDir := filepath.Dir(macOSDir)
+	bundle := filepath.Dir(contentsDir)
+	if filepath.Base(macOSDir) == "MacOS" &&
+		filepath.Base(contentsDir) == "Contents" &&
+		strings.HasSuffix(bundle, ".app") {
+		return bundle, true
+	}
+	return "", false
+}
+
+func darwinAutostartPlist(executable string) string {
+	if bundle, ok := appBundlePath(executable); ok {
+		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.linns-media-server</string>
+<key>AssociatedBundleIdentifiers</key><string>dev.linns-media-server</string>
+<key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>-a</string><string>%s</string><string>--args</string><string>--background</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+`, html.EscapeString(bundle))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.linns-media-server</string>
+<key>ProgramArguments</key><array><string>%s</string><string>--background</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+`, html.EscapeString(executable))
 }
 
 func setAutostart(enabled bool) error {
@@ -41,13 +77,5 @@ func setAutostart(enabled bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>dev.linns-media-server</string>
-<key>ProgramArguments</key><array><string>%s</string><string>--background</string></array>
-<key>RunAtLoad</key><true/>
-</dict></plist>
-`, html.EscapeString(executable))
-	return os.WriteFile(path, []byte(plist), 0o644)
+	return os.WriteFile(path, []byte(darwinAutostartPlist(executable)), 0o644)
 }

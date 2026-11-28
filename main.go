@@ -6,11 +6,18 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
 
 func main() {
+	if cache, err := os.UserCacheDir(); err == nil {
+		if err := configureApplicationDiagnostics(filepath.Join(cache, "FolderDLNA")); err != nil {
+			slog.Warn("Application diagnostics unavailable", "error", err)
+		}
+	}
+	slog.Info("Application starting")
 	if err := initializeLocalization(); err != nil {
 		slog.Error(err.Error())
 		os.Exit(1)
@@ -33,6 +40,7 @@ func main() {
 		slog.Error(tr("linn.log.application_stopped"), "error", err)
 		os.Exit(1)
 	}
+	slog.Info("Application exited normally")
 }
 
 func runHeadless(mediaPath, name, interfaceName string, port int, scanInterval time.Duration) error {

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/ipv4"
@@ -492,29 +493,80 @@ func formatUUID(value []byte) string {
 		value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
 }
 
+func interfacePriority(networkInterface net.Interface) (int, bool) {
+	if networkInterface.Flags&net.FlagUp == 0 ||
+		networkInterface.Flags&net.FlagMulticast == 0 ||
+		networkInterface.Flags&net.FlagLoopback != 0 ||
+		networkInterface.Flags&net.FlagPointToPoint != 0 {
+		return 0, false
+	}
+	lower := strings.ToLower(networkInterface.Name)
+	for _, prefix := range []string{"bridge", "vmnet", "vmenet", "docker", "virbr", "br-", "awdl", "llw", "utun", "tun", "tap", "wg", "tailscale", "vboxnet"} {
+		if strings.HasPrefix(lower, prefix) {
+			return 1, true
+		}
+	}
+	return 0, true
+}
+
+func firstPrivateIPv4(addresses []net.Addr) net.IP {
+	for _, address := range addresses {
+		ip, _, err := net.ParseCIDR(address.String())
+		if err == nil && ip.To4() != nil && ip.IsPrivate() {
+			return ip.To4()
+		}
+	}
+	return nil
+}
+
 func chooseInterface(name string) (*net.Interface, net.IP, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, nil, fmt.Errorf("list network interfaces: %w", err)
 	}
+	return chooseInterfaceFrom(name, interfaces, func(networkInterface net.Interface) ([]net.Addr, error) {
+		return networkInterface.Addrs()
+	})
+}
+
+func chooseInterfaceFrom(name string, interfaces []net.Interface, addrsFor func(net.Interface) ([]net.Addr, error)) (*net.Interface, net.IP, error) {
+	var bestIface *net.Interface
+	var bestIP net.IP
+	bestPriority := 2
 	for index := range interfaces {
 		networkInterface := &interfaces[index]
-		if name != "" && networkInterface.Name != name {
-			continue
+		priority := 0
+		if name != "" {
+			if networkInterface.Name != name ||
+				networkInterface.Flags&net.FlagUp == 0 ||
+				networkInterface.Flags&net.FlagMulticast == 0 ||
+				networkInterface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+		} else {
+			var eligible bool
+			priority, eligible = interfacePriority(*networkInterface)
+			if !eligible || priority >= bestPriority {
+				continue
+			}
 		}
-		if networkInterface.Flags&net.FlagUp == 0 || networkInterface.Flags&net.FlagMulticast == 0 || networkInterface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addresses, err := networkInterface.Addrs()
+		addresses, err := addrsFor(*networkInterface)
 		if err != nil {
 			continue
 		}
-		for _, address := range addresses {
-			ip, _, err := net.ParseCIDR(address.String())
-			if err == nil && ip.To4() != nil && ip.IsPrivate() {
-				return networkInterface, ip.To4(), nil
-			}
+		ip := firstPrivateIPv4(addresses)
+		if ip == nil {
+			continue
 		}
+		if name != "" || priority == 0 {
+			return networkInterface, ip, nil
+		}
+		bestIface = networkInterface
+		bestIP = ip
+		bestPriority = priority
+	}
+	if bestIface != nil {
+		return bestIface, bestIP, nil
 	}
 	if name != "" {
 		return nil, nil, fmt.Errorf("interface %q has no active private IPv4 multicast address", name)
@@ -704,14 +756,23 @@ type ssdpTarget struct {
 }
 
 type ssdpServer struct {
-	group      *net.UDPAddr
-	receiver   *net.UDPConn
-	sender     *net.UDPConn
-	location   string
-	udn        string
-	targets    []ssdpTarget
-	announceMu sync.Mutex
-	sendMu     sync.Mutex
+	group             *net.UDPAddr
+	receiver          *net.UDPConn
+	sender            *net.UDPConn
+	ifaceName         string
+	localIP           net.IP
+	location          string
+	udn               string
+	targets           []ssdpTarget
+	announceMu        sync.Mutex
+	sendMu            sync.Mutex
+	lastWriteErrLog   time.Time
+	peerMu            sync.Mutex
+	seenPeers         map[string]time.Time
+	multicastSeen     atomic.Bool
+	multicastWarned   atomic.Bool
+	selfCheckTimeout  time.Duration
+	onMulticastStatus func(blocked bool)
 }
 
 func newSSDP(networkInterface *net.Interface, location, udn string) (*ssdpServer, error) {
@@ -729,7 +790,7 @@ func newSSDP(networkInterface *net.Interface, location, udn string) (*ssdpServer
 	}
 	qualifiedUDN := "uuid:" + udn
 	return &ssdpServer{
-		group: group, receiver: receiver, sender: receiver,
+		group: group, receiver: receiver, sender: receiver, ifaceName: networkInterface.Name,
 		location: location, udn: qualifiedUDN,
 		targets: []ssdpTarget{
 			{typeName: "upnp:rootdevice", usn: qualifiedUDN + "::upnp:rootdevice"},
@@ -742,8 +803,15 @@ func newSSDP(networkInterface *net.Interface, location, udn string) (*ssdpServer
 }
 
 func configureSSDPSocket(socket *net.UDPConn, networkInterface *net.Interface) error {
-	if err := ipv4.NewPacketConn(socket).SetMulticastInterface(networkInterface); err != nil {
+	packetConn := ipv4.NewPacketConn(socket)
+	if err := packetConn.SetMulticastInterface(networkInterface); err != nil {
 		return fmt.Errorf("set SSDP multicast interface %s: %w", networkInterface.Name, err)
+	}
+	if err := packetConn.SetMulticastTTL(4); err != nil {
+		return fmt.Errorf("set SSDP multicast TTL on %s: %w", networkInterface.Name, err)
+	}
+	if err := packetConn.SetMulticastLoopback(true); err != nil {
+		return fmt.Errorf("enable SSDP multicast loopback on %s: %w", networkInterface.Name, err)
 	}
 	return nil
 }
@@ -755,6 +823,13 @@ func (server *ssdpServer) run(ctx context.Context) {
 		close(readDone)
 	}()
 	server.advertise("ssdp:alive")
+	selfCheckTimeout := server.selfCheckTimeout
+	if selfCheckTimeout <= 0 {
+		selfCheckTimeout = 2 * time.Second
+	}
+	selfCheck := time.NewTimer(selfCheckTimeout)
+	defer selfCheck.Stop()
+	selfCheckCh := selfCheck.C
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -767,6 +842,15 @@ func (server *ssdpServer) run(ctx context.Context) {
 				server.sender.Close()
 			}
 			return
+		case <-selfCheckCh:
+			selfCheckCh = nil
+			if !server.multicastSeen.Load() {
+				server.multicastWarned.Store(true)
+				slog.Warn("SSDP multicast self-check received no packets; check macOS Local Network permission", "interface", server.ifaceName, "group", ssdpAddress)
+				if server.onMulticastStatus != nil {
+					server.onMulticastStatus(true)
+				}
+			}
 		case <-ticker.C:
 			server.advertise("ssdp:alive")
 		}
@@ -816,19 +900,85 @@ func (server *ssdpServer) readSearches(ctx context.Context) {
 		_ = server.receiver.SetReadDeadline(time.Now().Add(time.Second))
 		count, address, err := server.receiver.ReadFromUDP(buffer)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			if networkError, ok := err.(net.Error); ok && networkError.Timeout() {
 				continue
 			}
-			return
+			slog.Warn("SSDP read failed", "interface", server.ifaceName, "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
 		}
-		headers, ok := parseSearch(buffer[:count])
+		packet := buffer[:count]
+		if server.isOwnAlivePacket(packet) {
+			server.markMulticastReceived()
+			continue
+		}
+		headers, ok := parseSearch(packet)
 		if !ok {
 			continue
 		}
+		if address != nil && address.IP != nil && !address.IP.IsLoopback() && (server.localIP == nil || !address.IP.Equal(server.localIP)) {
+			server.markMulticastReceived()
+		}
+		server.recordPeerSearch(address, headers["ST"])
 		go server.respondToSearch(ctx, address, headers)
+	}
+}
+
+func (server *ssdpServer) markMulticastReceived() {
+	if server.multicastSeen.CompareAndSwap(false, true) {
+		slog.Info("SSDP multicast verified", "interface", server.ifaceName)
+		if server.multicastWarned.Swap(false) && server.onMulticastStatus != nil {
+			server.onMulticastStatus(false)
+		}
+	}
+}
+
+func (server *ssdpServer) isOwnAlivePacket(packet []byte) bool {
+	lines := strings.Split(strings.ReplaceAll(string(packet), "\r\n", "\n"), "\n")
+	if len(lines) == 0 || !strings.EqualFold(strings.TrimSpace(lines[0]), "NOTIFY * HTTP/1.1") {
+		return false
+	}
+	var nts, usn string
+	for _, line := range lines[1:] {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(name)) {
+		case "NTS":
+			nts = strings.TrimSpace(value)
+		case "USN":
+			usn = strings.TrimSpace(value)
+		}
+	}
+	return strings.EqualFold(nts, "ssdp:alive") && server.udn != "" && strings.HasPrefix(usn, server.udn)
+}
+
+func (server *ssdpServer) recordPeerSearch(address *net.UDPAddr, st string) {
+	if address == nil || address.IP == nil {
+		return
+	}
+	peer := address.IP.String()
+	now := time.Now()
+	server.peerMu.Lock()
+	if server.seenPeers == nil {
+		server.seenPeers = make(map[string]time.Time)
+	}
+	last, ok := server.seenPeers[peer]
+	shouldLog := !ok || now.Sub(last) >= 5*time.Minute
+	if shouldLog {
+		server.seenPeers[peer] = now
+	}
+	server.peerMu.Unlock()
+	if shouldLog {
+		slog.Info("SSDP discovery request received", "peer", peer, "st", st)
 	}
 }
 
@@ -882,8 +1032,20 @@ func (server *ssdpServer) respondToSearch(ctx context.Context, address *net.UDPA
 
 func (server *ssdpServer) writePacket(packet []byte, address *net.UDPAddr) {
 	server.sendMu.Lock()
-	defer server.sendMu.Unlock()
-	_, _ = server.sender.WriteToUDP(packet, address)
+	_, err := server.sender.WriteToUDP(packet, address)
+	shouldLog := false
+	if err != nil && (server.lastWriteErrLog.IsZero() || time.Since(server.lastWriteErrLog) >= time.Minute) {
+		server.lastWriteErrLog = time.Now()
+		shouldLog = true
+	}
+	server.sendMu.Unlock()
+	if shouldLog {
+		destination := ""
+		if address != nil {
+			destination = address.String()
+		}
+		slog.Warn("SSDP send failed", "destination", destination, "interface", server.ifaceName, "error", err)
+	}
 }
 
 const deviceDescription = `<?xml version="1.0"?>

@@ -64,6 +64,14 @@ jobs:
       - name: Package
         run: fyne package -os ${{ matrix.target }} -release
 
+      - name: Configure macOS Info.plist
+        if: runner.os == 'macOS'
+        run: |
+          plutil -replace NSLocalNetworkUsageDescription -string "Linn's media server uses the local network so DLNA TVs and media players can discover and stream your libraries." "Linn's media server.app/Contents/Info.plist"
+          plutil -extract NSLocalNetworkUsageDescription raw "Linn's media server.app/Contents/Info.plist" >/dev/null
+          plutil -replace LSUIElement -bool true "Linn's media server.app/Contents/Info.plist"
+          codesign --force --deep --identifier dev.linns-media-server --sign - "Linn's media server.app"
+
       - name: Archive macOS application
         if: runner.os == 'macOS'
         run: ditto -c -k --sequesterRsrc --keepParent "Linn's media server.app" linns-media-server-macos-amd64.zip

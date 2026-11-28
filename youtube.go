@@ -28,6 +28,7 @@ var youtubeFeeds = []struct{ ID, Key, URL string }{
 	{"subscriptions", "linn.youtube.subscriptions", ":ytsubs"},
 	{"later", "linn.youtube.later", ":ytwatchlater"},
 	{"liked", "linn.youtube.liked", "https://www.youtube.com/playlist?list=LL"},
+	{"history", "linn.youtube.history", ":ythistory"},
 }
 
 type youtubeVideo struct {
@@ -210,6 +211,26 @@ func (bridge *youtubeBridge) version() uint32 {
 	return bridge.revision
 }
 
+func (bridge *youtubeBridge) autoRefresh(interval time.Duration, refresh func()) {
+	// Let the desktop event loop start before dispatching the initial refresh.
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-bridge.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if bridge.ctx.Err() != nil {
+			return
+		}
+		if bridge.hasSession() {
+			refresh()
+		}
+		timer.Reset(interval)
+	}
+}
+
 func (bridge *youtubeBridge) refresh(ctx context.Context, progress func(int, string)) error {
 	if !bridge.refreshMu.TryLock() {
 		return errors.New("linn.youtube.refreshing")
@@ -297,6 +318,7 @@ func (bridge *youtubeBridge) refresh(ctx context.Context, progress func(int, str
 	if len(failures) > 0 {
 		return fmt.Errorf("linn.youtube.feed_error: %s", strings.Join(failures, ", "))
 	}
+	slog.Info("YouTube lists refreshed", "revision", bridge.version())
 	return nil
 }
 
@@ -400,7 +422,8 @@ func youtubeVideoStream(ctx context.Context, id, sessionPath string, resolutions
 	// Public playback avoids account-specific SABR-only responses that expose just 360p.
 	data, err := youtubeJSON(ctx, append(slices.Clone(args), target...))
 	if err != nil && sessionPath != "" && ctx.Err() == nil {
-		args = append(args, "--cookies", sessionPath)
+		// Safari adds HLS formats when authenticated default clients expose only low-resolution SABR fallbacks.
+		args = append(args, "--cookies", sessionPath, "--extractor-args", "youtube:player_client=default,web_safari")
 		data, err = youtubeJSON(ctx, append(args, target...))
 	}
 	if err != nil {
@@ -504,6 +527,7 @@ func (bridge *youtubeBridge) serve(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	settings := bridge.playbackSettings()
+	slog.Info("YouTube stream selected", "video", id, "width", stream.Width, "height", stream.Height, "source_codec", stream.VideoCodec)
 	// shortcut: HTTP reads cannot confirm decoding; device learning needs renderer playback feedback.
 	for _, codec := range settings.Codecs {
 		written, streamErr := youtubeServeStream(ctx, writer, stream, codec)

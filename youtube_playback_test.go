@@ -134,14 +134,25 @@ func TestYouTubePlaybackUsesPublicExtractionBeforeAccount(t *testing.T) {
 			if restricted {
 				script += "exit 1; "
 			}
-			script += "esac\nprintf '%s' '" + testYouTubeStreamJSON + "'\n"
+			script += `esac
+case " $* " in
+  *" --cookies "*)
+    case " $* " in
+      *" --extractor-args youtube:player_client=default,web_safari "*) ;;
+      *) printf '%s' '{"url":"https://r.googlevideo.com/video","vcodec":"avc1.42001E","acodec":"mp4a.40.2","width":640,"height":320}'; exit 0;;
+    esac;;
+esac
+printf '%s' '` + testYouTubeStreamJSON + "'\n"
 			directory := mockYouTubeTools(t, map[string]string{"yt-dlp": script})
 			marker := filepath.Join(directory, "calls")
 			t.Setenv("CALLS", marker)
 			settings, _ := (youtubePlaybackSettings{}).normalized()
-			_, err := youtubeVideoStream(t.Context(), "jNQXAC9IVRw", "test-session", settings.Resolutions)
+			stream, err := youtubeVideoStream(t.Context(), "jNQXAC9IVRw", "test-session", settings.Resolutions)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if stream.Height != 2160 {
+				t.Fatalf("high-resolution formats were missed: %dx%d", stream.Width, stream.Height)
 			}
 			calls, _ := os.ReadFile(marker)
 			want := "public\n"

@@ -53,6 +53,7 @@ func TestYouTubeStreamFormats(t *testing.T) {
 
 func TestYouTubeCatalogAndLazyHead(t *testing.T) {
 	bridge := testYouTubeBridge(t)
+	bridge.feeds = map[string][]youtubeVideo{"history": bridge.feeds["recommended"]}
 	source := bridge.source()
 	catalog, err := newCatalog([]librarySource{source})
 	if err != nil {
@@ -60,7 +61,17 @@ func TestYouTubeCatalogAndLazyHead(t *testing.T) {
 	}
 	server := newMediaServer("Test", "test", "127.0.0.1:1339", net.IPv4(127, 0, 0, 1), catalog)
 	server.youtube = bridge
-	entries, ok := bridge.entries(source.ID+"/recommended", false)
+	folders, ok := bridge.entries(source.ID, false)
+	foundHistory := false
+	for _, folder := range folders {
+		if folder.Rel == source.ID+"/history" && folder.Dir && folder.Name == tr("linn.youtube.history") {
+			foundHistory = true
+		}
+	}
+	if !ok || !foundHistory {
+		t.Fatal("watch history folder is missing")
+	}
+	entries, ok := bridge.entries(source.ID+"/history", false)
 	if !ok || len(entries) != 1 {
 		t.Fatalf("entries: %#v", entries)
 	}
@@ -247,7 +258,7 @@ printf '%s' '{"entries":[{"id":"jNQXAC9IVRw","title":"Ready"},{"id":"jNQXAC9IVRw
 	if err := bridge.refresh(context.Background(), func(step int, _ string) { steps = append(steps, step) }); err != nil {
 		t.Fatal(err)
 	}
-	if len(steps) != 6 || steps[5] != 5 {
+	if len(steps) != len(youtubeFeeds)+2 || steps[len(steps)-1] != len(youtubeFeeds)+1 {
 		t.Fatalf("retry progress: %v", steps)
 	}
 	for _, feed := range youtubeFeeds {
@@ -308,7 +319,7 @@ func TestYouTubeCatalogSurvivesRestartButNotAccountChange(t *testing.T) {
 	if err := bridge.saveBrowserSession([]byte(testYouTubeSession)); err != nil {
 		t.Fatal(err)
 	}
-	bridge.feeds["recommended"] = []youtubeVideo{{ID: "jNQXAC9IVRw", Title: "Saved video"}}
+	bridge.feeds["history"] = []youtubeVideo{{ID: "jNQXAC9IVRw", Title: "Saved video"}}
 	if err := bridge.saveCatalog(); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +329,7 @@ func TestYouTubeCatalogSurvivesRestartButNotAccountChange(t *testing.T) {
 		t.Fatalf("metadata cache permissions/size: %v", err)
 	}
 	restarted, err := newYouTubeBridge(t.Context(), bridge.root)
-	if err != nil || len(restarted.feeds["recommended"]) != 1 {
+	if err != nil || len(restarted.feeds["history"]) != 1 {
 		t.Fatalf("last good list not restored: %v", err)
 	}
 	oldCache, err := os.ReadFile(file)

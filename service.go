@@ -14,14 +14,15 @@ import (
 )
 
 type serverOptions struct {
-	Name          string
-	Root          string
-	Sources       []librarySource
-	Identity      string
-	InterfaceName string
-	Port          int
-	ScanInterval  time.Duration
-	YouTube       *youtubeBridge
+	Name              string
+	Root              string
+	Sources           []librarySource
+	Identity          string
+	InterfaceName     string
+	Port              int
+	ScanInterval      time.Duration
+	YouTube           *youtubeBridge
+	OnDiscoveryStatus func(multicastBlocked bool)
 }
 
 type runningServer struct {
@@ -79,7 +80,15 @@ func startServer(parent context.Context, options serverOptions) (*runningServer,
 		listener.Close()
 		return nil, err
 	}
+	discovery.localIP = localIP
 	ctx, cancel := context.WithCancel(parent)
+	if options.OnDiscoveryStatus != nil {
+		discovery.onMulticastStatus = func(blocked bool) {
+			if ctx.Err() == nil {
+				options.OnDiscoveryStatus(blocked)
+			}
+		}
+	}
 	server.http.BaseContext = func(net.Listener) context.Context { return ctx }
 	running := &runningServer{cancel: cancel, done: make(chan struct{})}
 	httpErrors := make(chan error, 1)
